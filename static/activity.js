@@ -7,8 +7,7 @@ const PlaybackActivity = (() => {
   let expandedID = null;
   let filter = "all";
   let stale = false;
-  const filterButton = document.getElementById("activity-filter");
-  const filterMenu = document.getElementById("activity-filter-menu");
+  const sources = document.getElementById("activity-sources");
   const list = document.getElementById("activity-list");
   const more = document.getElementById("activity-more");
   const status = document.getElementById("activity-status");
@@ -98,37 +97,29 @@ const PlaybackActivity = (() => {
     more.hidden = filtered.length <= limit;
     status.textContent = stale ? "Activity history unavailable. Last results may be stale." : filtered.length ? "" : filter === "all" ? "No recent activity" : `No recent ${filter === "silo" ? "Silo" : "Plex"} activity`;
   }
-  function closeFilter(restoreFocus = false) {
-    filterMenu.hidden = true;
-    filterButton.setAttribute("aria-expanded", "false");
-    if (restoreFocus) filterButton.focus();
+  // Server chips, as on the Stats tab. The choice is saved as the
+  // historyFilter preference (settings.js), which then calls back below.
+  const chips = [["all", "All"], ["silo", "Silo"], ["plex", "Plex"]].map(([value, label]) => {
+    const chip = element("button", "stats-filter", label);
+    chip.type = "button";
+    chip.dataset.value = value;
+    chip.addEventListener("click", () => window.dispatchEvent(new CustomEvent("history-filter-change", { detail: value })));
+    return chip;
+  });
+  sources.append(...chips);
+  function markSource() {
+    for (const chip of chips) {
+      const active = chip.dataset.value === filter;
+      chip.classList.toggle("active", active);
+      chip.setAttribute("aria-pressed", String(active));
+    }
   }
-  filterButton.addEventListener("click", () => {
-    const opening = filterMenu.hidden;
-    filterMenu.hidden = !opening;
-    filterButton.setAttribute("aria-expanded", String(opening));
-    if (opening) filterMenu.querySelector("input:checked").focus();
-  });
-  filterMenu.addEventListener("change", event => {
-    if (event.target.name !== "history-source") return;
-    window.dispatchEvent(new CustomEvent("history-filter-change", { detail: event.target.value }));
-    closeFilter(true);
-  });
-  document.addEventListener("click", event => {
-    if (!event.target.closest(".history-filter")) closeFilter();
-  });
-  document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !filterMenu.hidden) { event.preventDefault(); closeFilter(true); }
-  });
+  markSource();
   window.addEventListener("monitor-settings-change", event => {
     const next = event.detail.historyFilter;
     if (!["all", "silo", "plex"].includes(next)) return;
     if (filter !== next) { filter = next; limit = 20; expandedID = null; render(); }
-    filterMenu.querySelector(`input[value="${filter}"]`).checked = true;
-    const label = `Filter history: ${filter === "all" ? "All" : filter === "silo" ? "Silo" : "Plex"}`;
-    filterButton.title = label;
-    filterButton.setAttribute("aria-label", label);
-    filterButton.classList.toggle("filter-active", filter !== "all");
+    markSource();
   });
   more.addEventListener("click", () => { limit += 20; render(); });
   document.getElementById("playback-history").addEventListener("click", event => {
