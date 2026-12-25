@@ -240,9 +240,15 @@ type discordCardInput struct {
 }
 
 type discordDisk struct {
-	Label   string
-	Percent float64
-	key     string // the filesystem: its used and total size
+	Label     string // the disk's role or mount, shown when there are several
+	Percent   float64
+	FreeGiB   float64
+	Libraries []discordLibraryShare // largest first
+}
+
+type discordLibraryShare struct {
+	Name    string
+	Percent float64 // of the disk's total
 }
 
 func (app *application) discordCardInput(ctx context.Context, now time.Time) discordCardInput {
@@ -290,67 +296,51 @@ func (app *application) discordCardInput(ctx context.Context, now time.Time) dis
 	return input
 }
 
-// discordDisks labels each media disk with the libraries on it, as the
-// System tab does, falling back to its role or the end of its path.
+// discordDisks groups the media disks by filesystem (Silo lists one per
+// library path) and works out each library's share of it, as the System
+// tab does: library bytes over the disk's total, which Silo gives in GiB.
 func discordDisks(disks []notificationDisk, libraries []libraryUsage) []discordDisk {
 	trim := func(path string) string { return strings.ToLower(strings.TrimRight(path, "/")) }
-	var result []discordDisk
+	var result []*discordDisk
+	byKey := map[string]*discordDisk{}
+	counted := map[string]map[string]bool{}
 	for _, disk := range disks {
 		if disk.Stale || disk.Unavailable || disk.Scratch || disk.Used == nil || disk.Total == nil || *disk.Total <= 0 || math.IsNaN(*disk.Used) || math.IsNaN(*disk.Total) {
 			continue
 		}
-		var names []string
-		if mount := trim(disk.Path); mount != "" {
-			for _, library := range libraries {
-				for _, raw := range library.Paths {
-					path := trim(raw)
-					if path == mount || strings.HasPrefix(path, mount+"/") || strings.HasPrefix(mount, path+"/") {
-						names = append(names, library.Name)
-						break
-					}
+		key := fmt.Sprintf("%g/%g", *disk.Used, *disk.Total)
+		group := byKey[key]
+		if group == nil {
+			group = &discordDisk{Label: firstNonEmpty(disk.Role, filepath.Base(strings.TrimRight(disk.Path, "/")), "Disk"),
+				Percent: math.Min(100, math.Max(0, *disk.Used / *disk.Total * 100)), FreeGiB: math.Max(0, *disk.Total-*disk.Used)}
+			byKey[key], counted[key] = group, map[string]bool{}
+			result = append(result, group)
+		}
+		mount := trim(disk.Path)
+		if mount == "" {
+			continue
+		}
+		for _, library := range libraries {
+			if counted[key][library.ID+"\x00"+library.Name] || library.Bytes <= 0 {
+				continue
+			}
+			for _, raw := range library.Paths {
+				path := trim(raw)
+				if path == mount || strings.HasPrefix(path, mount+"/") || strings.HasPrefix(mount, path+"/") {
+					counted[key][library.ID+"\x00"+library.Name] = true
+					group.Libraries = append(group.Libraries, discordLibraryShare{Name: library.Name,
+						Percent: math.Min(100, float64(library.Bytes)/(1<<30) / *disk.Total * 100)})
+					break
 				}
 			}
 		}
-		label := strings.Join(names, "/")
-		if label == "" {
-			label = firstNonEmpty(disk.Role, filepath.Base(strings.TrimRight(disk.Path, "/")), "Disk")
-		}
-		result = append(result, discordDisk{Label: label, Percent: math.Min(100, math.Max(0, *disk.Used / *disk.Total * 100)), key: fmt.Sprintf("%g/%g", *disk.Used, *disk.Total)})
 	}
-	return mergeDiscordDisks(result)
-}
-
-// mergeDiscordDisks joins entries for the same filesystem, which Silo lists
-// once per library path, into one: "Anime, Movies, Series 38%".
-func mergeDiscordDisks(disks []discordDisk) []discordDisk {
-	type group struct {
-		names   []string
-		seen    map[string]bool
-		percent float64
+	disksOut := make([]discordDisk, 0, len(result))
+	for _, group := range result {
+		sort.SliceStable(group.Libraries, func(i, j int) bool { return group.Libraries[i].Percent > group.Libraries[j].Percent })
+		disksOut = append(disksOut, *group)
 	}
-	var groups []*group
-	byKey := map[string]*group{}
-	for _, disk := range disks {
-		entry := byKey[disk.key]
-		if entry == nil {
-			entry = &group{seen: map[string]bool{}, percent: disk.Percent}
-			byKey[disk.key] = entry
-			groups = append(groups, entry)
-		}
-		for _, name := range strings.Split(disk.Label, "/") {
-			if !entry.seen[name] {
-				entry.seen[name] = true
-				entry.names = append(entry.names, name)
-			}
-		}
-	}
-	result := make([]discordDisk, 0, len(groups))
-	for _, entry := range groups {
-		sort.Strings(entry.names)
-		result = append(result, discordDisk{Label: strings.Join(entry.names, ", "), Percent: entry.percent})
-	}
-	sort.SliceStable(result, func(i, j int) bool { return result[i].Label < result[j].Label })
-	return result
+	return disksOut
 }
 
 // lastWatched is the most recently finished play, as a title.
@@ -418,12 +408,23 @@ func renderStatusCard(input discordCardInput) discordEmbed {
 	}
 	embed.Fields = append(embed.Fields, discordField{Name: "Host", Value: host})
 	if len(input.Disks) > 0 {
-		parts := make([]string, 0, len(input.Disks))
+		var lines []string
 		for _, disk := range input.Disks {
-			parts = append(parts, fmt.Sprintf("%s %.0f%%", escapeDiscord(disk.Label), disk.Percent))
+			line := fmt.Sprintf("%.0f%% used · %s free", disk.Percent, discordSize(disk.FreeGiB))
+			if len(input.Disks) > 1 {
+				line = escapeDiscord(disk.Label) + ": " + line
+			}
+			lines = append(lines, line)
+			if len(disk.Libraries) > 0 {
+				shares := make([]string, 0, len(disk.Libraries))
+				for _, library := range disk.Libraries {
+					shares = append(shares, escapeDiscord(library.Name)+" "+discordPercent(library.Percent))
+				}
+				lines = append(lines, strings.Join(shares, " · "))
+			}
 			amber = amber || disk.Percent >= float64(input.DiskThreshold)
 		}
-		embed.Fields = append(embed.Fields, discordField{Name: "Disks", Value: strings.Join(parts, " · ")})
+		embed.Fields = append(embed.Fields, discordField{Name: "Disks", Value: strings.Join(lines, "\n")})
 	}
 
 	playing, transcoding := 0, 0
@@ -459,6 +460,25 @@ func renderStatusCard(input discordCardInput) discordEmbed {
 		embed.Color = discordColorAmber
 	}
 	return embed
+}
+
+// discordSize formats GiB like the System tab: TiB from 1024 GiB.
+func discordSize(gib float64) string {
+	if gib >= 1024 {
+		return fmt.Sprintf("%.1f TiB", gib/1024)
+	}
+	if gib >= 100 {
+		return fmt.Sprintf("%.0f GiB", gib)
+	}
+	return fmt.Sprintf("%.1f GiB", gib)
+}
+
+// discordPercent shows a share, with "<1%" for a sliver.
+func discordPercent(percent float64) string {
+	if percent > 0 && percent < 0.5 {
+		return "<1%"
+	}
+	return fmt.Sprintf("%.0f%%", percent)
 }
 
 // discordRate formats bits per second as Mbps.

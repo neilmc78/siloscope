@@ -343,22 +343,29 @@ func TestDiscordShowsTitlesOnly(t *testing.T) {
 	}
 }
 
-// Silo lists a filesystem once per library path; the card shows it once.
-func TestDiscordDisksMergeSharedFilesystems(t *testing.T) {
-	used, total, small := 380.0, 1000.0, 50.0
+// Silo lists a filesystem once per library path; the card shows it once,
+// with each library's share of it, as the System tab does.
+func TestDiscordDisksShowLibraryShares(t *testing.T) {
+	tib := float64(1 << 40)
+	used, total := 6.6*1024, 17.3*1024 // GiB, as Silo reports them
 	disks := []notificationDisk{
-		{Path: "/media/anime", Used: &used, Total: &total},
-		{Path: "/media/anime2", Used: &used, Total: &total},
+		{Path: "/media/series", Used: &used, Total: &total},
 		{Path: "/media/movies", Used: &used, Total: &total},
-		{Path: "/scratch", Used: &small, Total: &total, Role: "Transcode"},
+		{Path: "/media/anime", Used: &used, Total: &total},
+		{Path: "/media/anime-extra", Used: &used, Total: &total},
+		{Path: "/media/music", Used: &used, Total: &total},
 	}
 	libraries := []libraryUsage{
-		{Name: "Anime", Paths: []string{"/media/anime", "/media/anime2"}},
-		{Name: "Movies", Paths: []string{"/media/movies"}},
+		{ID: "1", Name: "Series", Paths: []string{"/media/series"}, Bytes: int64(3.7 * tib)},
+		{ID: "2", Name: "Movies", Paths: []string{"/media/movies"}, Bytes: int64(2.5 * tib)},
+		{ID: "3", Name: "Anime", Paths: []string{"/media/anime", "/media/anime-extra"}, Bytes: 134862018150},
+		{ID: "4", Name: "YouTube", Paths: []string{"/media/series/youtube"}, Bytes: 4939212390},
+		{ID: "5", Name: "Music", Paths: []string{"/media/music"}},
 	}
-	got := discordDisks(disks, libraries)
-	if len(got) != 2 || got[0].Label != "Anime, Movies" || got[0].Percent != 38 || got[1].Label != "Transcode" || got[1].Percent != 5 {
-		t.Fatalf("disks = %+v, want Anime, Movies 38%% and Transcode 5%%", got)
+	embed := renderStatusCard(discordCardInput{Disks: discordDisks(disks, libraries), DiskThreshold: 90})
+	want := "38% used · 10.7 TiB free\nSeries 21% · Movies 14% · Anime 1% · YouTube <1%"
+	if got := fieldValue(embed, "Disks"); got != want {
+		t.Fatalf("disks = %q, want %q", got, want)
 	}
 }
 
