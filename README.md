@@ -386,7 +386,7 @@ Siloscope can send the same alerts to a Discord channel, and keep one status car
 2. Set `DISCORD_WEBHOOK_URL` in `.env`. Optionally set `DISCORD_MENTION_ROLE_ID` to a role to ping on outages, and `DISCORD_STATUS_INTERVAL`.
 3. Rerun `docker compose up -d`.
 
-The status card appears within a minute. It shows whether Silo (and Plex) are online and since when, the last outage and how long it lasted, host CPU, memory and network, disk use per library, how many streams are playing, up to five titles now playing, and the last title watched. A restart too short to raise an alert still shows as the last outage. The card's time shows when it last updated.
+The status card appears within a minute. It shows whether Silo (and Plex) are online and since when, the last outage and how long it lasted, host CPU, memory and network, disk use per library, how many streams are playing, up to five titles now playing, and the last title watched. A restart too short to raise an alert still shows as the last outage. The card opens with "As of" and the time it last updated, in each reader's time zone, so a card that has stopped updating is easy to spot. Discord keeps the time a message was first posted, so the post itself keeps its original time.
 
 By default Discord gets outage and recovery, sustained CPU above 90% for 5 minutes, and full disk alerts. Change them, send a test, or repost the card under **Settings → Notifications → Discord**.
 

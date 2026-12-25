@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -26,7 +25,6 @@ import (
 // short, so a quick restart shows on the card without raising an alert.
 
 const (
-	discordCardRefresh   = 5 * time.Minute // edit at least this often, so the card's time stays current
 	discordNowPlayingMax = 5
 	discordColorGreen    = 0x2ecc71
 	discordColorAmber    = 0xf1c40f
@@ -65,8 +63,6 @@ type discordStatus struct {
 	sessions   map[string][]notificationSession
 	disks      []notificationDisk
 	disksAt    time.Time
-	lastHash   [32]byte
-	lastEdit   time.Time
 	loggedErrs map[string]bool
 }
 
@@ -143,7 +139,6 @@ func (status *discordStatus) observeDisks(disks []notificationDisk, sampledAt ti
 func (status *discordStatus) requestRepost() {
 	status.mu.Lock()
 	status.state.MessageID = ""
-	status.lastHash = [32]byte{}
 	status.saveLocked()
 	status.mu.Unlock()
 	select {
@@ -177,23 +172,15 @@ func (app *application) runDiscordStatus(ctx context.Context) {
 	}
 }
 
-// tick posts the card, or edits it when it changed or is getting old.
+// tick posts the card, or edits it. Each edit moves its "As of" time, so
+// every tick edits: a message's own timestamp is fixed when it is posted.
 func (status *discordStatus) tick(ctx context.Context, now time.Time) {
 	input := status.app.discordCardInput(ctx, now)
-	embed := renderStatusCard(input)
-	// The hash leaves out the timestamp, which changes every tick.
-	unstamped, _ := json.Marshal(embed)
-	hash := sha256.Sum256(unstamped)
-	embed.Timestamp = now.UTC().Format(time.RFC3339)
-	payload := discordMessage{Embeds: []discordEmbed{embed}, AllowedMentions: discordAllowedMentions{Parse: []string{}}}
+	payload := discordMessage{Embeds: []discordEmbed{renderStatusCard(input)}, AllowedMentions: discordAllowedMentions{Parse: []string{}}}
 
 	status.mu.Lock()
 	messageID := status.state.MessageID
-	unchanged := messageID != "" && hash == status.lastHash && now.Sub(status.lastEdit) < discordCardRefresh
 	status.mu.Unlock()
-	if unchanged {
-		return
-	}
 	if messageID != "" {
 		code, _, err := status.client.request(ctx, http.MethodPatch, "/messages/"+messageID, payload)
 		if err == nil && code == http.StatusNotFound {
@@ -219,7 +206,6 @@ func (status *discordStatus) tick(ctx context.Context, now time.Time) {
 		status.state.MessageID = messageID
 		status.saveLocked()
 	}
-	status.lastHash, status.lastEdit = hash, now
 	status.loggedErrs = map[string]bool{}
 	status.mu.Unlock()
 }
@@ -256,6 +242,7 @@ type discordCardInput struct {
 type discordDisk struct {
 	Label   string
 	Percent float64
+	key     string // the filesystem: its used and total size
 }
 
 func (app *application) discordCardInput(ctx context.Context, now time.Time) discordCardInput {
@@ -328,7 +315,39 @@ func discordDisks(disks []notificationDisk, libraries []libraryUsage) []discordD
 		if label == "" {
 			label = firstNonEmpty(disk.Role, filepath.Base(strings.TrimRight(disk.Path, "/")), "Disk")
 		}
-		result = append(result, discordDisk{Label: label, Percent: math.Min(100, math.Max(0, *disk.Used / *disk.Total * 100))})
+		result = append(result, discordDisk{Label: label, Percent: math.Min(100, math.Max(0, *disk.Used / *disk.Total * 100)), key: fmt.Sprintf("%g/%g", *disk.Used, *disk.Total)})
+	}
+	return mergeDiscordDisks(result)
+}
+
+// mergeDiscordDisks joins entries for the same filesystem, which Silo lists
+// once per library path, into one: "Anime, Movies, Series 38%".
+func mergeDiscordDisks(disks []discordDisk) []discordDisk {
+	type group struct {
+		names   []string
+		seen    map[string]bool
+		percent float64
+	}
+	var groups []*group
+	byKey := map[string]*group{}
+	for _, disk := range disks {
+		entry := byKey[disk.key]
+		if entry == nil {
+			entry = &group{seen: map[string]bool{}, percent: disk.Percent}
+			byKey[disk.key] = entry
+			groups = append(groups, entry)
+		}
+		for _, name := range strings.Split(disk.Label, "/") {
+			if !entry.seen[name] {
+				entry.seen[name] = true
+				entry.names = append(entry.names, name)
+			}
+		}
+	}
+	result := make([]discordDisk, 0, len(groups))
+	for _, entry := range groups {
+		sort.Strings(entry.names)
+		result = append(result, discordDisk{Label: strings.Join(entry.names, ", "), Percent: entry.percent})
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].Label < result[j].Label })
 	return result
@@ -357,10 +376,12 @@ func (s *store) lastWatched(ctx context.Context) (string, time.Time) {
 	return session.titleText(), time.UnixMilli(ended)
 }
 
-// renderStatusCard builds the card's embed, without its timestamp. It only
-// reads titles and server names from sessions: never users or devices.
+// renderStatusCard builds the card's embed. It only reads titles and server
+// names from sessions: never users or devices.
 func renderStatusCard(input discordCardInput) discordEmbed {
-	embed := discordEmbed{Title: "Silo status", Color: discordColorGreen}
+	// Embed titles don't render Discord timestamps, so the time leads the
+	// description, in each viewer's own time zone, with how long ago.
+	embed := discordEmbed{Description: fmt.Sprintf("**As of <t:%d:t>** · <t:%d:R>", input.Now.Unix(), input.Now.Unix()), Color: discordColorGreen}
 	amber := false
 	for _, source := range input.Sources {
 		value := "⚪ Waiting for the first check"

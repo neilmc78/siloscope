@@ -74,10 +74,10 @@ type discordAllowedMentions struct {
 }
 
 type discordEmbed struct {
-	Title     string         `json:"title"`
-	Color     int            `json:"color"`
-	Fields    []discordField `json:"fields"`
-	Timestamp string         `json:"timestamp,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Color       int            `json:"color"`
+	Fields      []discordField `json:"fields"`
 }
 
 type discordField struct {
