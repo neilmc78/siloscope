@@ -1906,3 +1906,9 @@ button.stats-added-body:focus-visible { outline: 2px solid var(--primary); outli
 .stats-heat-legend > span:last-child { margin-left: 2px; }
 .stats-heat-swatch { width: 11px; height: 11px; border-radius: 3px; }
 .stats-heat-swatch.empty { background: var(--hairline-strong); opacity: 0.45; }
+
+/* Settings → Notifications → Discord (notifications.js openDiscord). */
+.notification-discord:not(:empty) { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--border); }
+.notification-section-title { margin: 0 0 4px; font-size: 18px; }
+.notification-section-intro { margin: 0 0 16px; text-align: left; }
+.notification-discord-status:empty { display: none; }

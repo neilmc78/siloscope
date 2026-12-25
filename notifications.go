@@ -42,6 +42,9 @@ func (rules notificationRules) valid() bool {
 }
 
 type notificationDevice struct {
+	// Kind is empty for a web push device, or "discord" for the Discord
+	// destination (device id discordDeviceID), which has no subscription.
+	Kind              string                                `json:"kind,omitempty"`
 	PendingTranscodes map[string]map[string]*transcodeCheck `json:"-"`
 	Outages           map[string]*serviceOutage             `json:"outages,omitempty"`
 	DiskActive        map[string]bool                       `json:"disk_active,omitempty"`
@@ -72,6 +75,10 @@ type pushMessage struct {
 	Body  string `json:"body"`
 	Tag   string `json:"tag"`
 	URL   string `json:"url"`
+	// Discord is the alert's text for Discord (discord.go), which never
+	// names people or devices; Mention lets it ping the configured role.
+	Discord string `json:"-"`
+	Mention bool   `json:"-"`
 }
 
 type pushDelivery struct {
@@ -87,14 +94,18 @@ type notificationService struct {
 	queue      chan pushDelivery
 	lastSample time.Time
 	client     *http.Client
+	push       bool           // PUSH_CONTACT is set: web push is offered
+	discord    *discordClient // DISCORD_WEBHOOK_URL is set
 }
 
-func newNotificationService(directory, contact string) (*notificationService, error) {
+// newNotificationService loads the alert store. contact enables web push;
+// discord adds the Discord destination. Either may be unset.
+func newNotificationService(directory, contact string, discord *discordClient) (*notificationService, error) {
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, err
 	}
 	service := &notificationService{
-		path: filepath.Join(directory, "notifications.json"), contact: contact,
+		path: filepath.Join(directory, "notifications.json"), contact: contact, push: contact != "", discord: discord,
 		queue:  make(chan pushDelivery, 128),
 		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
@@ -103,8 +114,17 @@ func newNotificationService(directory, contact string) (*notificationService, er
 		if json.Unmarshal(raw, &service.store) != nil || service.store.PrivateKey == "" || service.store.PublicKey == "" || service.store.Devices == nil {
 			return nil, errors.New("invalid notification store")
 		}
-		for _, device := range service.store.Devices {
-			if device == nil || !validPushSubscription(device.Subscription) || !device.Rules.valid() {
+		for id, device := range service.store.Devices {
+			if device != nil && device.Kind == "discord" && id == discordDeviceID {
+				if discord == nil {
+					delete(service.store.Devices, id) // DISCORD_WEBHOOK_URL was removed
+					continue
+				}
+				device.Rules.Details = false
+			} else if device == nil || device.Kind != "" || !validPushSubscription(device.Subscription) {
+				return nil, errors.New("invalid notification device")
+			}
+			if !device.Rules.valid() {
 				return nil, errors.New("invalid notification device")
 			}
 			device.HighSince = time.Time{}
@@ -113,7 +133,7 @@ func newNotificationService(directory, contact string) (*notificationService, er
 			}
 			device.SeenAt = make(map[string]time.Time)
 		}
-		return service, nil
+		return service, service.ensureDiscordDevice()
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -126,7 +146,16 @@ func newNotificationService(directory, contact string) (*notificationService, er
 	if err := service.save(); err != nil {
 		return nil, err
 	}
-	return service, nil
+	return service, service.ensureDiscordDevice()
+}
+
+// ensureDiscordDevice adds the Discord destination, with its defaults, the
+// first time DISCORD_WEBHOOK_URL is set, and saves the store either way.
+func (service *notificationService) ensureDiscordDevice() error {
+	if service.discord != nil && service.store.Devices[discordDeviceID] == nil {
+		service.store.Devices[discordDeviceID] = &notificationDevice{Kind: "discord", Rules: discordDefaultRules(), SeenAt: make(map[string]time.Time)}
+	}
+	return service.save()
 }
 
 func (service *notificationService) save() error {
@@ -193,14 +222,14 @@ func (app *application) notificationsJSON(writer http.ResponseWriter, request *h
 			Enabled   bool              `json:"enabled"`
 			PublicKey string            `json:"public_key"`
 			Defaults  notificationRules `json:"defaults"`
-		}{service != nil, publicKey, defaultNotificationRules()})
+		}{service != nil && service.push, publicKey, defaultNotificationRules()})
 		return
 	}
 	if !sameOriginSettingsRequest(request) {
 		writeJSONError(writer, http.StatusForbidden, "Same-origin request required")
 		return
 	}
-	if service == nil {
+	if service == nil || !service.push {
 		writeJSONError(writer, http.StatusServiceUnavailable, "Push notifications are not configured on this server")
 		return
 	}
@@ -247,20 +276,7 @@ func (app *application) notificationsJSON(writer http.ResponseWriter, request *h
 			device = &notificationDevice{Subscription: input.Subscription}
 			service.store.Devices[id] = device
 		}
-		if device.Rules.Disk != input.Rules.Disk || device.Rules.DiskThreshold != input.Rules.DiskThreshold {
-			device.DiskActive = nil
-		}
-		if device.Rules.ServiceDown != input.Rules.ServiceDown {
-			device.Outages = nil
-		}
-		if device.Rules != *input.Rules {
-			device.HighSince = time.Time{}
-			device.CPUActive = false
-			device.Seen = nil
-			device.SeenAt = nil
-			device.PendingTranscodes = nil
-		}
-		device.Rules = *input.Rules
+		device.applyRules(*input.Rules)
 	case "delete":
 		delete(service.store.Devices, id)
 	case "test":
@@ -299,6 +315,24 @@ func (app *application) notificationsJSON(writer http.ResponseWriter, request *h
 	_ = json.NewEncoder(writer).Encode(struct {
 		Rules notificationRules `json:"rules"`
 	}{rules})
+}
+
+// applyRules changes a device's rules, resetting the alert state they affect.
+func (device *notificationDevice) applyRules(rules notificationRules) {
+	if device.Rules.Disk != rules.Disk || device.Rules.DiskThreshold != rules.DiskThreshold {
+		device.DiskActive = nil
+	}
+	if device.Rules.ServiceDown != rules.ServiceDown {
+		device.Outages = nil
+	}
+	if device.Rules != rules {
+		device.HighSince = time.Time{}
+		device.CPUActive = false
+		device.Seen = nil
+		device.SeenAt = nil
+		device.PendingTranscodes = nil
+	}
+	device.Rules = rules
 }
 
 func (service *notificationService) enqueue(id string, message pushMessage) bool {

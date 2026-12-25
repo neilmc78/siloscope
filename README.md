@@ -148,6 +148,10 @@ services:
          REPLACEMENT_DATA_DIR: /data/replacements
          PUSH_CONTACT: ${PUSH_CONTACT:-}
          PUSH_DATA_DIR: /data/push
+         DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+         DISCORD_MENTION_ROLE_ID: ${DISCORD_MENTION_ROLE_ID:-}
+         DISCORD_STATUS_INTERVAL: ${DISCORD_STATUS_INTERVAL:-60}
+         DISCORD_DATA_DIR: /data/discord
          ACTIVITY_DATA_DIR: /data/activity
          HOST_PROC_DIR: /host/proc
          HOST_NETWORK_STATS_DIR: /host/network
@@ -296,6 +300,10 @@ Without the monitoring key, live Silo plays are picked up by a 15-second poll in
 | `HOST_PROC_DIR` | unset | Host process statistics path; supplied by the process override |
 | `PUSH_CONTACT` | unset | Enables Web Push when set to a real `mailto:` address or HTTPS contact URL |
 | `PUSH_DATA_DIR` | `/data/push` in Compose | Persistent notification data; required when push is enabled |
+| `DISCORD_WEBHOOK_URL` | unset | Discord channel webhook; enables Discord alerts and the status card |
+| `DISCORD_MENTION_ROLE_ID` | unset | Role pinged on outage and recovery alerts only |
+| `DISCORD_STATUS_INTERVAL` | `60` | Seconds between status card updates, 30 to 600 |
+| `DISCORD_DATA_DIR` | `/data/discord` in Compose | Status card state; falls back to `PUSH_DATA_DIR`, then `ACTIVITY_DATA_DIR` |
 | `ACTIVITY_DATA_DIR` | `/data/activity` in Docker/Compose | Playback history database (`siloscope.db`); set explicitly for standalone binaries |
 
 The image is published for AMD64 and ARM64 at `ghcr.io/neilmc78/silo-monitor`. Every merge to `main` is released automatically as the next patch version, with release binaries and the Silo plugin attached; its release notes say whether the plugin changed. A pull request titled with `[minor]` or `[major]` bumps that part of the version instead. Changes to docs, tests or workflows alone make no release.
@@ -369,6 +377,22 @@ Choose the alerts you want under **Settings > Notifications**:
 Set `PUSH_CONTACT`, open Siloscope over HTTPS, and enable notifications on each device. On iOS 16.4 or later, first add Siloscope to the Home Screen and open it there. Titles and usernames are optional notification details.
 
 Alerts can arrive with the dashboard closed. Delivery depends on connectivity and device permissions; Siloscope cannot alert while it is down.
+
+### Discord
+
+Siloscope can send the same alerts to a Discord channel, and keep one status card there that it edits in place.
+
+1. In Discord, open the channel's settings, then **Integrations → Webhooks**, create a webhook and copy its URL.
+2. Set `DISCORD_WEBHOOK_URL` in `.env`. Optionally set `DISCORD_MENTION_ROLE_ID` to a role to ping on outages, and `DISCORD_STATUS_INTERVAL`.
+3. Rerun `docker compose up -d`.
+
+The status card appears within a minute. It shows whether Silo (and Plex) are online and since when, the last outage and how long it lasted, host CPU, memory and network, disk use per library, how many streams are playing, up to five titles now playing, and the last title watched. A restart too short to raise an alert still shows as the last outage. The card's time shows when it last updated.
+
+By default Discord gets outage and recovery, sustained CPU above 90% for 5 minutes, and full disk alerts. Change them, send a test, or repost the card under **Settings → Notifications → Discord**.
+
+Only titles go to Discord: never usernames, profiles, IP addresses, devices, players or locations. Mentions in titles never ping anyone. The webhook URL is never logged or shown in Siloscope.
+
+Siloscope runs next to Silo, so if the whole machine goes down, the card simply stops updating and no alert is sent. Watch for that with a monitor on another machine, such as Uptime Kuma.
 
 ### InfiniDysk
 
