@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -268,7 +269,7 @@ func TestDiscordStatusCard(t *testing.T) {
 	status.observe("Silo", true, nil, start)
 
 	status.tick(ctx, start)
-	status.tick(ctx, start.Add(time.Minute)) // unchanged: no request
+	status.tick(ctx, start.Add(time.Minute)) // every tick edits, moving "As of"
 	status.observe("Silo", true, []notificationSession{{SessionID: "a", MediaType: "movie", Title: "Heat"}}, start.Add(90*time.Second))
 	status.tick(ctx, start.Add(2*time.Minute)) // changed: PATCH
 	mu.Lock()
@@ -282,7 +283,7 @@ func TestDiscordStatusCard(t *testing.T) {
 	for _, request := range requests {
 		methods = append(methods, request.Method+" "+strings.TrimPrefix(request.Path, "/api/webhooks/1/token"))
 	}
-	want := "POST |PATCH /messages/card-1|PATCH /messages/card-1|POST "
+	want := "POST |PATCH /messages/card-1|PATCH /messages/card-1|PATCH /messages/card-1|POST "
 	if got := strings.Join(methods, "|"); got != want {
 		t.Fatalf("requests = %q, want %q", got, want)
 	}
@@ -290,8 +291,10 @@ func TestDiscordStatusCard(t *testing.T) {
 	if !strings.Contains(string(raw), `"status_message_id":"card-2"`) {
 		t.Fatalf("discord.json = %s, want the reposted card's id", raw)
 	}
-	if embed := requests[1].Body.Embeds; len(embed) != 1 || embed[0].Timestamp == "" || !strings.Contains(fieldValue(embed[0], "Now playing"), "Heat · Silo") {
-		t.Fatalf("edited card = %+v", requests[1].Body)
+	asOf := start.Add(2 * time.Minute).Unix()
+	if embed := requests[2].Body.Embeds; len(embed) != 1 || embed[0].Title != "" || !strings.HasPrefix(embed[0].Description, fmt.Sprintf("**As of <t:%d:t>** · <t:%d:R>", asOf, asOf)) ||
+		!strings.Contains(fieldValue(embed[0], "Now playing"), "Heat · Silo") {
+		t.Fatalf("edited card = %+v, want As of the edit's time and Heat playing", requests[2].Body)
 	}
 }
 
@@ -337,6 +340,32 @@ func TestDiscordShowsTitlesOnly(t *testing.T) {
 	}
 	if !strings.Contains(output, `S.W.A.T. Exiles S01E08 · Edgemont`) || !strings.Contains(output, "1 transcoding") {
 		t.Fatalf("output lacks the titles or counts: %s", output)
+	}
+}
+
+// Silo lists a filesystem once per library path; the card shows it once,
+// with each library's share of it, as the System tab does.
+func TestDiscordDisksShowLibraryShares(t *testing.T) {
+	tib := float64(1 << 40)
+	used, total := 6.6*1024, 17.3*1024 // GiB, as Silo reports them
+	disks := []notificationDisk{
+		{Path: "/media/series", Used: &used, Total: &total},
+		{Path: "/media/movies", Used: &used, Total: &total},
+		{Path: "/media/anime", Used: &used, Total: &total},
+		{Path: "/media/anime-extra", Used: &used, Total: &total},
+		{Path: "/media/music", Used: &used, Total: &total},
+	}
+	libraries := []libraryUsage{
+		{ID: "1", Name: "Series", Paths: []string{"/media/series"}, Bytes: int64(3.7 * tib)},
+		{ID: "2", Name: "Movies", Paths: []string{"/media/movies"}, Bytes: int64(2.5 * tib)},
+		{ID: "3", Name: "Anime", Paths: []string{"/media/anime", "/media/anime-extra"}, Bytes: 134862018150},
+		{ID: "4", Name: "YouTube", Paths: []string{"/media/series/youtube"}, Bytes: 4939212390},
+		{ID: "5", Name: "Music", Paths: []string{"/media/music"}},
+	}
+	embed := renderStatusCard(discordCardInput{Disks: discordDisks(disks, libraries), DiskThreshold: 90})
+	want := "38% used · 10.7 TiB free\nSeries 21% · Movies 14% · Anime 1% · YouTube <1%"
+	if got := fieldValue(embed, "Disks"); got != want {
+		t.Fatalf("disks = %q, want %q", got, want)
 	}
 }
 
