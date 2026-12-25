@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// serviceOutageDelay is how long a server must stay unavailable before an
+// alert, so a routine restart (a minute or so) raises none. The Discord
+// status card still records every outage, however short.
+const serviceOutageDelay = 2 * time.Minute
+
 type serviceOutage struct {
 	Active bool `json:"active"`
 	// ActiveSince is when the outage that raised the alert began, kept so
@@ -60,8 +65,8 @@ func (service *notificationService) observeService(key, label string, healthy *b
 			if outage.Since.IsZero() {
 				outage.Since = now
 			}
-			if !outage.Active && now.Sub(outage.Since) >= time.Minute {
-				message := pushMessage{Title: "Service unavailable", Body: activityText(label) + " has been unavailable for at least 60 seconds.", Tag: "service-" + key, URL: "/?view=system"}
+			if !outage.Active && now.Sub(outage.Since) >= serviceOutageDelay {
+				message := pushMessage{Title: "Service unavailable", Body: activityText(label) + " has been unavailable for at least 2 minutes.", Tag: "service-" + key, URL: "/?view=system"}
 				message.Discord, message.Mention = discordServiceDown(activityText(label), now.Sub(outage.Since))
 				if service.enqueue(id, message) {
 					outage.Active = true

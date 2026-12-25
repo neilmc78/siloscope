@@ -219,21 +219,20 @@ func TestDiscordOutageAlerts(t *testing.T) {
 			}
 		}
 	}
-	// A 25-second blip raises nothing.
-	for _, step := range []struct {
-		at      time.Duration
-		healthy *bool
-	}{{0, &healthy}, {10 * time.Second, &unhealthy}, {20 * time.Second, &unhealthy}, {35 * time.Second, &healthy}} {
-		service.observeService("Silo", "Silo", step.healthy, start.Add(step.at))
-	}
-	if messages := queued(); len(messages) != 0 {
-		t.Fatalf("a short blip queued %+v", messages)
-	}
-	// A real outage: down after a minute, back four minutes after it began.
-	for at := 40 * time.Second; at <= 4*time.Minute+40*time.Second; at += 10 * time.Second {
+	// A restart that takes 110 seconds raises nothing.
+	service.observeService("Silo", "Silo", &healthy, start)
+	for at := 10 * time.Second; at <= 2*time.Minute; at += 10 * time.Second {
 		service.observeService("Silo", "Silo", &unhealthy, start.Add(at))
 	}
-	service.observeService("Silo", "Silo", &healthy, start.Add(4*time.Minute+50*time.Second))
+	service.observeService("Silo", "Silo", &healthy, start.Add(130*time.Second))
+	if messages := queued(); len(messages) != 0 {
+		t.Fatalf("an outage under 2 minutes queued %+v", messages)
+	}
+	// A real outage: down after two minutes, back four minutes after it began.
+	for at := 140 * time.Second; at <= 6*time.Minute+20*time.Second; at += 10 * time.Second {
+		service.observeService("Silo", "Silo", &unhealthy, start.Add(at))
+	}
+	service.observeService("Silo", "Silo", &healthy, start.Add(6*time.Minute+20*time.Second))
 	messages := queued()
 	if len(messages) != 2 || !messages[0].Mention || !strings.HasPrefix(messages[0].Discord, "🔴 **Silo is unavailable**") ||
 		!messages[1].Mention || messages[1].Discord != "🟢 **Silo is back** — down for 4 min." {

@@ -372,7 +372,7 @@ Choose the alerts you want under **Settings > Notifications**:
 | Disk | Usage exceeds your selected threshold |
 | Playback | A new Silo or Plex session starts |
 | Transcoding | A new session is transcoding at its one-time check around one minute after discovery; includes audio-only transcoding |
-| Service | Silo, Plex, or an enabled node becomes unavailable or recovers |
+| Service | Silo, Plex, or an enabled node is unavailable for 2 minutes, and when it recovers. Shorter outages, such as a scheduled restart, raise no alert |
 
 Set `PUSH_CONTACT`, open Siloscope over HTTPS, and enable notifications on each device. On iOS 16.4 or later, first add Siloscope to the Home Screen and open it there. Titles and usernames are optional notification details.
 
