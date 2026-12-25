@@ -104,6 +104,7 @@ type application struct {
 	network       *hostNetworkSampler
 	processes     *processSampler
 	notifications *notificationService
+	discordStatus *discordStatus
 }
 
 func main() {
@@ -137,19 +138,44 @@ func main() {
 	} else {
 		log.Print("ACTIVITY_DATA_DIR is unset; playback history is disabled")
 	}
-	if contact := strings.TrimSpace(os.Getenv("PUSH_CONTACT")); contact != "" {
+	discord, err := loadDiscordConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	contact := strings.TrimSpace(os.Getenv("PUSH_CONTACT"))
+	notificationDir := ""
+	if contact != "" {
 		contactURL, err := url.Parse(contact)
 		if err != nil || (contactURL.Scheme != "mailto" && contactURL.Scheme != "https") || (contactURL.Scheme == "mailto" && !strings.Contains(contactURL.Opaque, "@")) || (contactURL.Scheme == "https" && contactURL.Host == "") {
 			log.Fatal("PUSH_CONTACT must be a mailto address or HTTPS contact URL")
 		}
-		directory := strings.TrimSpace(os.Getenv("PUSH_DATA_DIR"))
-		if directory == "" {
+		notificationDir = strings.TrimSpace(os.Getenv("PUSH_DATA_DIR"))
+		if notificationDir == "" {
 			log.Fatal("PUSH_DATA_DIR is required when PUSH_CONTACT is set")
 		}
-		app.notifications, err = newNotificationService(directory, contact)
+	} else if discord != nil {
+		notificationDir = discord.dataDir
+	}
+	if notificationDir != "" {
+		var client *discordClient
+		if discord != nil {
+			client = discord.client
+		}
+		app.notifications, err = newNotificationService(notificationDir, contact, client)
 		if err != nil {
 			log.Fatal("notification storage could not be initialized: ", err)
 		}
+	}
+	if discord != nil {
+		sources := []string{"Silo"}
+		if cfg.plexURL != nil {
+			sources = append(sources, "Plex")
+		}
+		app.discordStatus, err = newDiscordStatus(app, discord.client, discord.interval, discord.dataDir, sources)
+		if err != nil {
+			log.Fatal("discord status storage could not be initialized: ", err)
+		}
+		log.Printf("%s enabled; status card every %s", redactedDiscordWebhook(discord.client.id), discord.interval)
 	}
 	server := &http.Server{
 		Addr:              cfg.address,
@@ -179,6 +205,9 @@ func main() {
 	}
 	if app.notifications != nil {
 		go app.runNotifications(ctx)
+	}
+	if app.discordStatus != nil {
+		go app.runDiscordStatus(ctx)
 	}
 
 	go func() {
@@ -321,6 +350,8 @@ func (a *application) routes() http.Handler {
 	mux.HandleFunc("GET /api/processes", a.processCPUJSON)
 	mux.HandleFunc("GET /api/notifications", a.notificationsJSON)
 	mux.HandleFunc("POST /api/notifications", a.notificationsJSON)
+	mux.HandleFunc("GET /api/notifications/discord", a.discordSettingsJSON)
+	mux.HandleFunc("POST /api/notifications/discord", a.discordSettingsJSON)
 	mux.HandleFunc("GET /api/sessions", a.siloSessionsJSON)
 	mux.HandleFunc("GET /api/silo/poster", a.siloPoster)
 	mux.HandleFunc("GET /api/plex/sessions", a.plexSessionsJSON)
@@ -391,9 +422,12 @@ func (a *application) captureResourceSample(ctx context.Context) {
 	if err := json.Unmarshal(body, &payload); err != nil || !payload.Available || payload.System == nil {
 		return
 	}
-	if a.notifications != nil {
-		if sampledAt, err := time.Parse(time.RFC3339, payload.SampledAt); err == nil {
+	if sampledAt, err := time.Parse(time.RFC3339, payload.SampledAt); err == nil {
+		if a.notifications != nil {
 			a.notifications.observeDisks(payload.System.Disks, sampledAt, time.Now())
+		}
+		if a.discordStatus != nil {
+			a.discordStatus.observeDisks(payload.System.Disks, sampledAt)
 		}
 	}
 

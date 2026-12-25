@@ -56,6 +56,9 @@ func (app *application) pollActivity(ctx context.Context) {
 				sessions = payload.Sessions
 			}
 			now := time.Now()
+			if app.discordStatus != nil {
+				app.discordStatus.observe(source, available, sessions, now)
+			}
 			if app.notifications != nil {
 				app.notifications.observeService(source, source, &available, now)
 			}

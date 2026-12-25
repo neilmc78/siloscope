@@ -8,9 +8,12 @@ import (
 )
 
 type serviceOutage struct {
-	Active   bool      `json:"active"`
-	Since    time.Time `json:"-"`
-	LastSeen time.Time `json:"-"`
+	Active bool `json:"active"`
+	// ActiveSince is when the outage that raised the alert began, kept so
+	// the recovery can say how long it lasted.
+	ActiveSince time.Time `json:"active_since,omitzero"`
+	Since       time.Time `json:"-"`
+	LastSeen    time.Time `json:"-"`
 }
 
 func (service *notificationService) observeService(key, label string, healthy *bool, now time.Time) {
@@ -40,17 +43,31 @@ func (service *notificationService) observeService(key, label string, healthy *b
 		outage.LastSeen = now
 		if *healthy {
 			outage.Since = time.Time{}
-			if outage.Active && service.enqueue(id, pushMessage{Title: "Service recovered", Body: activityText(label) + " is available again.", Tag: "service-" + key, URL: "/?view=system"}) {
-				outage.Active = false
-				changed = true
+			if outage.Active {
+				var down time.Duration
+				if !outage.ActiveSince.IsZero() {
+					down = now.Sub(outage.ActiveSince)
+				}
+				message := pushMessage{Title: "Service recovered", Body: activityText(label) + " is available again.", Tag: "service-" + key, URL: "/?view=system"}
+				message.Discord, message.Mention = discordServiceUp(activityText(label), down)
+				if service.enqueue(id, message) {
+					outage.Active = false
+					outage.ActiveSince = time.Time{}
+					changed = true
+				}
 			}
 		} else {
 			if outage.Since.IsZero() {
 				outage.Since = now
 			}
-			if !outage.Active && now.Sub(outage.Since) >= time.Minute && service.enqueue(id, pushMessage{Title: "Service unavailable", Body: activityText(label) + " has been unavailable for at least 60 seconds.", Tag: "service-" + key, URL: "/?view=system"}) {
-				outage.Active = true
-				changed = true
+			if !outage.Active && now.Sub(outage.Since) >= time.Minute {
+				message := pushMessage{Title: "Service unavailable", Body: activityText(label) + " has been unavailable for at least 60 seconds.", Tag: "service-" + key, URL: "/?view=system"}
+				message.Discord, message.Mention = discordServiceDown(activityText(label), now.Sub(outage.Since))
+				if service.enqueue(id, message) {
+					outage.Active = true
+					outage.ActiveSince = outage.Since
+					changed = true
+				}
 			}
 		}
 	}

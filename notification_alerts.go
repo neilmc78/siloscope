@@ -139,7 +139,8 @@ func (service *notificationService) observeDisks(disks []notificationDisk, sampl
 				continue
 			}
 			if percent >= float64(device.Rules.DiskThreshold) && !device.DiskActive[key] {
-				message := pushMessage{Title: "High disk usage", Body: fmt.Sprintf("%s usage exceeded %d%%", label, device.Rules.DiskThreshold), Tag: fmt.Sprintf("disk-high-%x", sha256.Sum256([]byte(key))), URL: "/?view=system"}
+				message := pushMessage{Title: "High disk usage", Body: fmt.Sprintf("%s usage exceeded %d%%", label, device.Rules.DiskThreshold), Tag: fmt.Sprintf("disk-high-%x", sha256.Sum256([]byte(key))), URL: "/?view=system",
+					Discord: discordDiskHigh(firstNonEmpty(disk.Path, label), percent)}
 				if service.enqueue(id, message) {
 					if device.DiskActive == nil {
 						device.DiskActive = make(map[string]bool)
@@ -188,7 +189,8 @@ func (service *notificationService) observeCPU(sample resourceHistorySample, now
 				changed = true
 			}
 			if sampledAt.Sub(device.HighSince) >= time.Duration(device.Rules.Minutes)*time.Minute && now.Sub(device.LastCPU) >= time.Duration(device.Rules.Cooldown)*time.Minute {
-				message := pushMessage{Title: "Sustained high CPU", Body: fmt.Sprintf("CPU is %.0f%%, above %d%% for at least %d minutes.", *sample.CPU, device.Rules.Threshold, device.Rules.Minutes), Tag: "cpu-high", URL: "/?view=system"}
+				message := pushMessage{Title: "Sustained high CPU", Body: fmt.Sprintf("CPU is %.0f%%, above %d%% for at least %d minutes.", *sample.CPU, device.Rules.Threshold, device.Rules.Minutes), Tag: "cpu-high", URL: "/?view=system",
+					Discord: discordCPUHigh(*sample.CPU, device.Rules.Threshold, device.Rules.Minutes)}
 				if service.enqueue(id, message) {
 					device.LastCPU = now
 					device.CPUActive = true
@@ -201,7 +203,7 @@ func (service *notificationService) observeCPU(sample resourceHistorySample, now
 				changed = true
 			}
 			if device.CPUActive && *sample.CPU <= float64(max(0, device.Rules.Threshold-5)) {
-				if !device.Rules.Recovery || service.enqueue(id, pushMessage{Title: "CPU recovered", Body: fmt.Sprintf("CPU usage is now %.0f%%.", *sample.CPU), Tag: "cpu-recovery", URL: "/?view=system"}) {
+				if !device.Rules.Recovery || service.enqueue(id, pushMessage{Title: "CPU recovered", Body: fmt.Sprintf("CPU usage is now %.0f%%.", *sample.CPU), Tag: "cpu-recovery", URL: "/?view=system", Discord: discordCPURecovered(*sample.CPU)}) {
 					device.CPUActive = false
 					changed = true
 				}
@@ -277,10 +279,14 @@ func (service *notificationService) observeSessions(source string, sessions []no
 					continue
 				}
 				body := fmt.Sprintf("%s: %d new %s event(s).", source, len(matches), strings.ToLower(kind))
-				if device.Rules.Details && len(matches) == 1 {
+				if device.Rules.Details && device.Kind == "" && len(matches) == 1 {
 					body = matches[0].notificationDetail(source)
 				}
-				if service.enqueue(id, pushMessage{Title: kind + " started", Body: body, Tag: source + "-" + strings.ToLower(kind), URL: "/?view=playing"}) && kind == "Transcode" {
+				message := pushMessage{Title: kind + " started", Body: body, Tag: source + "-" + strings.ToLower(kind), URL: "/?view=playing"}
+				if device.Kind == "discord" {
+					message.Discord = discordSessions(kind, source, matches) // titles only
+				}
+				if service.enqueue(id, message) && kind == "Transcode" {
 					for _, session := range matches {
 						pending[session.key()].Notify = false
 					}
@@ -334,6 +340,21 @@ func (service *notificationService) deliver(ctx context.Context) {
 			service.mu.Lock()
 			device := service.store.Devices[delivery.Device]
 			if device == nil {
+				service.mu.Unlock()
+				continue
+			}
+			if device.Kind == "discord" {
+				service.mu.Unlock()
+				if service.discord != nil {
+					status, err := service.discord.sendAlert(ctx, delivery.Message)
+					// A deleted webhook keeps the destination: it is configured
+					// by DISCORD_WEBHOOK_URL, not by a subscription to expire.
+					logDiscordStatus("alert", status, err)
+				}
+				continue
+			}
+			if !service.push {
+				// Kept from when PUSH_CONTACT was set; delivered again once it is.
 				service.mu.Unlock()
 				continue
 			}
