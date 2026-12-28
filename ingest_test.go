@@ -265,11 +265,11 @@ func TestIngestersRecordPlaysAndLinkAccounts(t *testing.T) {
 	fake.mu.Unlock()
 	notify("playing", 60000)
 	waitFor(t, "plex play", func() bool {
-		return count(`SELECT COUNT(*) FROM plays WHERE source='plex' AND session_key='sess-a'`) == 1
+		return count(`SELECT COUNT(*) FROM plays WHERE source='plex' AND session_key LIKE 'sess-a|500|99|%'`) == 1
 	})
 	var method, sourceRange, sourceRes, hw, sub, location string
 	var bandwidth int
-	if err := s.db.QueryRow(`SELECT play_method, source_video_dynamic_range, source_video_resolution, transcode_hw_encode, subtitle_decision, location, bandwidth_kbps FROM plays WHERE session_key='sess-a'`).
+	if err := s.db.QueryRow(`SELECT play_method, source_video_dynamic_range, source_video_resolution, transcode_hw_encode, subtitle_decision, location, bandwidth_kbps FROM plays WHERE session_key LIKE 'sess-a|500|99|%'`).
 		Scan(&method, &sourceRange, &sourceRes, &hw, &sub, &location, &bandwidth); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestIngestersRecordPlaysAndLinkAccounts(t *testing.T) {
 	notify("playing", 61200)
 	notify("playing", 3000000) // seek: not counted
 	waitFor(t, "plex measurement", func() bool {
-		return count(`SELECT COUNT(*) FROM plays WHERE session_key='sess-a' AND played_s BETWEEN 1 AND 2 AND paused_s = 1`) == 1
+		return count(`SELECT COUNT(*) FROM plays WHERE session_key LIKE 'sess-a|500|99|%' AND played_s BETWEEN 1 AND 2 AND paused_s = 1`) == 1
 	})
 	// The session ends: Plex sends stopped and drops it from /status/sessions.
 	fake.mu.Lock()
@@ -294,11 +294,39 @@ func TestIngestersRecordPlaysAndLinkAccounts(t *testing.T) {
 	fake.mu.Unlock()
 	notify("stopped", 3000000)
 	waitFor(t, "plex stop", func() bool {
-		return count(`SELECT COUNT(*) FROM plays WHERE session_key='sess-a' AND status='stopped' AND watched=0`) == 1
+		return count(`SELECT COUNT(*) FROM plays WHERE session_key LIKE 'sess-a|500|99|%' AND status='stopped' AND watched=0`) == 1
 	})
-	if events := count(`SELECT COUNT(*) FROM play_events e JOIN plays p ON p.id=e.play_id WHERE p.session_key='sess-a' AND e.kind IN ('start','pause','resume','stop')`); events != 4 {
+	if events := count(`SELECT COUNT(*) FROM play_events e JOIN plays p ON p.id=e.play_id WHERE p.session_key LIKE 'sess-a|500|99|%' AND e.kind IN ('start','pause','resume','stop')`); events != 4 {
 		t.Fatalf("plex play events = %d, want start/pause/resume/stop", events)
 	}
+
+	// Plex keeps an app's session id for everything it plays until it
+	// closes. The next title, and a replay of the first, are new plays: the
+	// finished play keeps its own title.
+	playItem := func(ratingKey, title string) {
+		fake.mu.Lock()
+		fake.plexSessions = strings.Replace(strings.Replace(plexSessionXML("playing", 60000), `ratingKey="500"`, `ratingKey="`+ratingKey+`"`, 1), `title="Big Film"`, `title="`+title+`"`, 1)
+		fake.mu.Unlock()
+		_ = plexSocket.WriteJSON(map[string]any{"NotificationContainer": map[string]any{"type": "playing", "PlaySessionStateNotification": []map[string]any{{"sessionKey": "12", "ratingKey": ratingKey, "viewOffset": 60000, "state": "playing"}}}})
+	}
+	playItem("501", "Next Film")
+	waitFor(t, "second title on the same app", func() bool {
+		return count(`SELECT COUNT(*) FROM plays WHERE session_key LIKE 'sess-a|501|99|%' AND title='Next Film'`) == 1
+	})
+	playItem("500", "Big Film")
+	waitFor(t, "first title played again", func() bool {
+		return count(`SELECT COUNT(*) FROM plays WHERE session_key LIKE 'sess-a|500|99|%'`) == 2
+	})
+	if titles := count(`SELECT COUNT(*) FROM plays WHERE source='plex' AND origin='live' AND title='Big Film'`); titles != 2 {
+		t.Fatalf("Big Film plays = %d, want the first play kept and the replay added", titles)
+	}
+	fake.mu.Lock()
+	fake.plexSessions = `<MediaContainer size="0"/>`
+	fake.mu.Unlock()
+	notify("stopped", 60000)
+	waitFor(t, "replay stopped", func() bool {
+		return count(`SELECT COUNT(*) FROM plays WHERE source='plex' AND status='active'`) == 0
+	})
 
 	// Linking: Silo "sam" carries the Plex identity abc123def456; Plex user 99's
 	// avatar URL carries the same uuid. They end up as one person.
@@ -339,7 +367,7 @@ func TestIngestersRecordPlaysAndLinkAccounts(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	app.activityJSON(recorder, httptest.NewRequest(http.MethodGet, "/api/activity", nil))
 	var entries []playbackActivity
-	if err := json.Unmarshal(recorder.Body.Bytes(), &entries); err != nil || len(entries) != 4 {
+	if err := json.Unmarshal(recorder.Body.Bytes(), &entries); err != nil || len(entries) != 6 {
 		t.Fatalf("activity = %d entries, %v: %s", len(entries), err, recorder.Body.String())
 	}
 }

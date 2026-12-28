@@ -126,7 +126,8 @@ type plexXMLStream struct {
 }
 
 type plexTracker struct {
-	key        string
+	identity   string // plexIdentity: which live session this is
+	key        string // the play's session_key: identity plus when it was first seen
 	playID     int64
 	sessionKey string
 	state      string
@@ -149,8 +150,8 @@ type plexNotification struct {
 type plexIngester struct {
 	app       *application
 	store     *store
-	trackers  map[string]*plexTracker // by play key
-	bySession map[string]string       // Plex sessionKey -> play key
+	trackers  map[string]*plexTracker // by plexIdentity
+	bySession map[string]string       // Plex sessionKey -> plexIdentity
 	notify    chan []plexNotification
 	connected atomic.Bool
 	ownerID   string // plex.tv id of the server owner, who appears as account "1"
@@ -239,8 +240,12 @@ func (ingest *plexIngester) run(ctx context.Context) {
 			now := time.Now()
 			unknown := false
 			for _, note := range batch {
-				key, ok := ingest.bySession[note.SessionKey]
-				tracker := ingest.trackers[key]
+				identity, ok := ingest.bySession[note.SessionKey]
+				tracker := ingest.trackers[identity]
+				// The app moved on to another item: read the sessions for it.
+				if ok && note.RatingKey != "" && !strings.Contains(identity, "|"+note.RatingKey+"|") {
+					tracker = nil
+				}
 				if !ok || tracker == nil {
 					unknown = unknown || note.State != "stopped"
 					continue
@@ -280,6 +285,30 @@ func (ingest *plexIngester) safetyInterval() time.Duration {
 	}
 }
 
+// plexIdentity names one live playback: the Plex session, the item and the
+// user. Plex reuses a session's id for everything one app plays until it
+// closes (a binge, or another profile on the same TV), and its sessionKey
+// after a restart, so neither alone tells plays apart.
+func plexIdentity(session plexXMLSession) string {
+	return firstNonEmpty(session.Session.ID, "sk:"+session.SessionKey) + "|" + session.RatingKey + "|" + session.User.ID
+}
+
+// plexPlayKey is a new play's session_key: its identity and when Siloscope
+// first saw it, so a later play of the same item on the same app is a new
+// row instead of overwriting the old one.
+func plexPlayKey(identity string, now time.Time) string {
+	return identity + "|" + strconv.FormatInt(now.UnixMilli(), 10)
+}
+
+// plexKeyIdentity recovers the identity from a play key. Keys from before
+// plexPlayKey have none, so their trackers end at the next reconcile.
+func plexKeyIdentity(key string) string {
+	if index := strings.LastIndex(key, "|"); index > 0 {
+		return key[:index]
+	}
+	return "legacy:" + key
+}
+
 func (ingest *plexIngester) restoreTrackers(ctx context.Context) {
 	rows, err := ingest.store.db.QueryContext(ctx, `SELECT id, session_key, COALESCE(state, 'playing'), COALESCE(end_position_s, 0), updated_at,
 		COALESCE(played_s, 0), COALESCE(paused_s, 0), COALESCE(start_position_s, 0), COALESCE(play_method, ''), COALESCE(media_duration_s, 0)
@@ -293,7 +322,8 @@ func (ingest *plexIngester) restoreTrackers(ctx context.Context) {
 		var updated int64
 		if rows.Scan(&tracker.playID, &tracker.key, &tracker.state, &tracker.offset, &updated, &tracker.played, &tracker.paused, &tracker.startPos, &tracker.method, &tracker.duration) == nil {
 			tracker.at = time.UnixMilli(updated)
-			ingest.trackers[tracker.key] = tracker
+			tracker.identity = plexKeyIdentity(tracker.key)
+			ingest.trackers[tracker.identity] = tracker
 		}
 	}
 }
@@ -359,23 +389,20 @@ func (ingest *plexIngester) reconcile(ctx context.Context, now time.Time) {
 	present := map[string]bool{}
 	ingest.bySession = map[string]string{}
 	for _, session := range append(container.Videos, container.Tracks...) {
-		key := session.Session.ID
-		if key == "" {
-			key = "sk:" + session.SessionKey + ":" + session.RatingKey
-		}
+		identity := plexIdentity(session)
 		if session.Player.State == "stopped" {
 			continue
 		}
-		present[key] = true
-		ingest.bySession[session.SessionKey] = key
-		tracker := ingest.trackers[key]
+		present[identity] = true
+		ingest.bySession[session.SessionKey] = identity
+		tracker := ingest.trackers[identity]
 		if tracker == nil {
-			tracker = &plexTracker{key: key, sessionKey: session.SessionKey, state: session.Player.State, offset: session.ViewOffset / 1000, at: now, startPos: session.ViewOffset / 1000}
-			ingest.trackers[key] = tracker
+			tracker = &plexTracker{identity: identity, key: plexPlayKey(identity, now), sessionKey: session.SessionKey, state: session.Player.State, offset: session.ViewOffset / 1000, at: now, startPos: session.ViewOffset / 1000}
+			ingest.trackers[identity] = tracker
 			id, err := ingest.recordSession(ctx, session, tracker, now, true)
 			if err != nil {
 				ingest.noteError(err)
-				delete(ingest.trackers, key)
+				delete(ingest.trackers, identity)
 				continue
 			}
 			tracker.playID = id
@@ -389,10 +416,10 @@ func (ingest *plexIngester) reconcile(ctx context.Context, now time.Time) {
 		}
 		ingest.observe(ctx, tracker, session.Player.State, session.ViewOffset/1000, now)
 	}
-	for key, tracker := range ingest.trackers {
-		if !present[key] {
+	for identity, tracker := range ingest.trackers {
+		if !present[identity] {
 			ingest.finish(ctx, tracker, now)
-			delete(ingest.trackers, key)
+			delete(ingest.trackers, identity)
 		}
 	}
 }
