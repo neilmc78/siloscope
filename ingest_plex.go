@@ -219,9 +219,15 @@ func (ingest *plexIngester) run(ctx context.Context) {
 	if ingest.store.getState("plex.live_since") == "" {
 		_ = ingest.store.setState("plex.live_since", strconv.FormatInt(time.Now().UnixMilli(), 10))
 	}
+	if ingest.store.getState(plexKeysSinceState) == "" {
+		_ = ingest.store.setState(plexKeysSinceState, strconv.FormatInt(time.Now().UnixMilli(), 10))
+	}
 	ingest.restoreTrackers(ctx)
 	ingest.syncAccounts(ctx)
-	go ingest.importHistory(ctx)
+	go func() {
+		ingest.importHistory(ctx)
+		ingest.repairLiveHistory(ctx)
+	}()
 	go ingest.listen(ctx)
 	ingest.reconcile(ctx, time.Now())
 
@@ -960,89 +966,117 @@ func (ingest *plexIngester) syncServerAccounts(ctx context.Context) {
 // importHistory copies Plex's own watch log once, for plays before Siloscope
 // started listening. Plex records only finished views (no duration, client or
 // stream details), so imported rows carry what it has and count as watched.
+// plexHistoryItem is one finished view in Plex's history.
+type plexHistoryItem struct {
+	HistoryKey           string `xml:"historyKey,attr"`
+	RatingKey            string `xml:"ratingKey,attr"`
+	ParentRatingKey      string `xml:"parentRatingKey,attr"`
+	GrandparentRatingKey string `xml:"grandparentRatingKey,attr"`
+	Type                 string `xml:"type,attr"`
+	Title                string `xml:"title,attr"`
+	ParentTitle          string `xml:"parentTitle,attr"`
+	GrandparentTitle     string `xml:"grandparentTitle,attr"`
+	Index                *int   `xml:"index,attr"`
+	ParentIndex          *int   `xml:"parentIndex,attr"`
+	ViewedAt             int64  `xml:"viewedAt,attr"`
+	AccountID            string `xml:"accountID,attr"`
+	DeviceID             string `xml:"deviceID,attr"`
+	LibrarySectionID     string `xml:"librarySectionID,attr"`
+}
+
+const plexHistoryPage = 500
+
+// historyPage reads one page of Plex's history, newest first.
+func (ingest *plexIngester) historyPage(ctx context.Context, start int) ([]plexHistoryItem, error) {
+	body, err := ingest.get(ctx, "/status/sessions/history/all", url.Values{"sort": {"viewedAt:desc"}},
+		map[string]string{"X-Plex-Container-Start": strconv.Itoa(start), "X-Plex-Container-Size": strconv.Itoa(plexHistoryPage)})
+	if err != nil {
+		return nil, err
+	}
+	var container struct {
+		Items []plexHistoryItem `xml:",any"`
+	}
+	if err := xml.Unmarshal(body, &container); err != nil {
+		return nil, err
+	}
+	return container.Items, nil
+}
+
+// historyAccount is the account a history view belongs to, or 0.
+func (ingest *plexIngester) historyAccount(ctx context.Context, item plexHistoryItem) int64 {
+	if item.AccountID == "" {
+		return 0
+	}
+	accountID, err := ingest.store.ensureAccount(ctx, accountInfo{Source: "plex", ExternalID: item.AccountID}, time.Unix(item.ViewedAt, 0))
+	if err != nil {
+		return 0
+	}
+	return accountID
+}
+
+// recordHistoryItem stores one finished view from Plex's history as a play.
+func (ingest *plexIngester) recordHistoryItem(ctx context.Context, item plexHistoryItem) error {
+	viewed := time.Unix(item.ViewedAt, 0)
+	key := "history:" + firstNonEmpty(item.HistoryKey, item.RatingKey+":"+strconv.FormatInt(item.ViewedAt, 10)+":"+item.AccountID)
+	fields := playFields{}
+	fields.set("status", "stopped")
+	fields.set("state", "stopped")
+	fields.set("origin", "plex_history")
+	fields.set("started_at", viewed)
+	fields.set("ended_at", viewed)
+	fields.set("watched", true)
+	fields.set("percent_complete", 100.0)
+	fields.set("media_type", item.Type)
+	fields.set("item_id", item.RatingKey)
+	fields.set("parent_item_id", item.ParentRatingKey)
+	fields.set("grandparent_item_id", item.GrandparentRatingKey)
+	fields.set("library_id", item.LibrarySectionID)
+	fields.set("device_id", item.DeviceID)
+	posterKey := item.RatingKey
+	if item.Type == "episode" {
+		fields.set("title", item.GrandparentTitle)
+		fields.set("series_title", item.GrandparentTitle)
+		fields.set("episode_title", item.Title)
+		fields.set("season_number", item.ParentIndex)
+		fields.set("episode_number", item.Index)
+		posterKey = firstNonEmpty(item.GrandparentRatingKey, item.RatingKey)
+	} else {
+		fields.set("title", item.Title)
+	}
+	if _, err := strconv.ParseUint(posterKey, 10, 64); err == nil {
+		fields.set("poster_url", "/api/plex/poster?id="+posterKey)
+	}
+	if accountID := ingest.historyAccount(ctx, item); accountID != 0 {
+		fields.set("account_id", accountID)
+	}
+	_, _, err := ingest.store.upsertPlay(ctx, "plex", key, fields)
+	return err
+}
+
 func (ingest *plexIngester) importHistory(ctx context.Context) {
 	if ingest.store.getState("plex.history.imported") != "" {
 		return
 	}
 	liveSince, _ := strconv.ParseInt(ingest.store.getState("plex.live_since"), 10, 64)
 	imported := 0
-	for start := 0; ctx.Err() == nil; start += 500 {
-		body, err := ingest.get(ctx, "/status/sessions/history/all", url.Values{"sort": {"viewedAt:desc"}},
-			map[string]string{"X-Plex-Container-Start": strconv.Itoa(start), "X-Plex-Container-Size": "500"})
+	for start := 0; ctx.Err() == nil; start += plexHistoryPage {
+		items, err := ingest.historyPage(ctx, start)
 		if err != nil {
 			ingest.noteError(fmt.Errorf("Plex history import paused: %w", err))
 			return
 		}
-		var container struct {
-			Size  int `xml:"size,attr"`
-			Items []struct {
-				HistoryKey           string `xml:"historyKey,attr"`
-				RatingKey            string `xml:"ratingKey,attr"`
-				ParentRatingKey      string `xml:"parentRatingKey,attr"`
-				GrandparentRatingKey string `xml:"grandparentRatingKey,attr"`
-				Type                 string `xml:"type,attr"`
-				Title                string `xml:"title,attr"`
-				ParentTitle          string `xml:"parentTitle,attr"`
-				GrandparentTitle     string `xml:"grandparentTitle,attr"`
-				Index                *int   `xml:"index,attr"`
-				ParentIndex          *int   `xml:"parentIndex,attr"`
-				ViewedAt             int64  `xml:"viewedAt,attr"`
-				AccountID            string `xml:"accountID,attr"`
-				DeviceID             string `xml:"deviceID,attr"`
-				LibrarySectionID     string `xml:"librarySectionID,attr"`
-			} `xml:",any"`
-		}
-		if err := xml.Unmarshal(body, &container); err != nil {
-			ingest.noteError(err)
-			return
-		}
-		for _, item := range container.Items {
+		for _, item := range items {
 			viewed := time.Unix(item.ViewedAt, 0)
 			if item.ViewedAt == 0 || (liveSince > 0 && viewed.UnixMilli() >= liveSince) {
 				continue
 			}
-			key := "history:" + firstNonEmpty(item.HistoryKey, item.RatingKey+":"+strconv.FormatInt(item.ViewedAt, 10)+":"+item.AccountID)
-			fields := playFields{}
-			fields.set("status", "stopped")
-			fields.set("state", "stopped")
-			fields.set("origin", "plex_history")
-			fields.set("started_at", viewed)
-			fields.set("ended_at", viewed)
-			fields.set("watched", true)
-			fields.set("percent_complete", 100.0)
-			fields.set("media_type", item.Type)
-			fields.set("item_id", item.RatingKey)
-			fields.set("parent_item_id", item.ParentRatingKey)
-			fields.set("grandparent_item_id", item.GrandparentRatingKey)
-			fields.set("library_id", item.LibrarySectionID)
-			fields.set("device_id", item.DeviceID)
-			posterKey := item.RatingKey
-			if item.Type == "episode" {
-				fields.set("title", item.GrandparentTitle)
-				fields.set("series_title", item.GrandparentTitle)
-				fields.set("episode_title", item.Title)
-				fields.set("season_number", item.ParentIndex)
-				fields.set("episode_number", item.Index)
-				posterKey = firstNonEmpty(item.GrandparentRatingKey, item.RatingKey)
-			} else {
-				fields.set("title", item.Title)
-			}
-			if _, err := strconv.ParseUint(posterKey, 10, 64); err == nil {
-				fields.set("poster_url", "/api/plex/poster?id="+posterKey)
-			}
-			if item.AccountID != "" {
-				accountID, err := ingest.store.ensureAccount(ctx, accountInfo{Source: "plex", ExternalID: item.AccountID}, viewed)
-				if err == nil {
-					fields.set("account_id", accountID)
-				}
-			}
-			if _, _, err := ingest.store.upsertPlay(ctx, "plex", key, fields); err != nil {
+			if err := ingest.recordHistoryItem(ctx, item); err != nil {
 				ingest.noteError(err)
 				return
 			}
 			imported++
 		}
-		if len(container.Items) < 500 {
+		if len(items) < plexHistoryPage {
 			break
 		}
 	}
